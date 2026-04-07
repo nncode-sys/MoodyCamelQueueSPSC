@@ -3,58 +3,67 @@
 #include <chrono>
 #include <atomic>
 
-// This includes the local header from your 'include' folder
+// Local includes
 #include "readerwriterqueue.h"
+#include "MemoryPool.h"
+#include "Poolode.h"
 
 int main()
 {
-    // Initialize the SPSC Queue.
-    // We pre-allocate space for 100 items to avoid dynamic allocation during execution.
-    moodycamel::ReaderWriterQueue<int> queue(100);
+    // Initialize your MemoryPool with a starting capacity of 100
+    MemoryPool<POOLODE> myPool(100);
 
-    // We use an atomic boolean to signal the consumer when the producer is finished.
+    // Initialize the queue to transport our custom smart pointers
+    moodycamel::ReaderWriterQueue<PoolPtr> queue(100);
+
     std::atomic<bool> producer_done{false};
 
     // --- PRODUCER THREAD ---
     std::thread producer([&]()
                          {
         for (int i = 1; i <= 20; ++i) {
-            // enqueue() returns false only if memory allocation fails 
-            queue.enqueue(i);
-            std::cout << "[Producer] Enqueued item: " << i << "\n";
             
-            // Simulate some work being done to generate data
+            // Allocate the object using your pool
+            POOLODE* raw_ptr = myPool.create(i);
+            
+            // Wrap it in the smart pointer with our custom deleter
+            PoolPtr node(raw_ptr, PoolDeleter{&myPool});
+            
+            std::cout << "[Producer] Sent POOLODE ID: " << node->id << "\n";
+            
+            // Move it into the queue (transfers ownership to the consumer)
+            queue.enqueue(std::move(node));
+            
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         
-        // Signal that no more items will be sent
         producer_done = true;
         std::cout << "[Producer] Finished generating data.\n"; });
 
     // --- CONSUMER THREAD ---
     std::thread consumer([&]()
                          {
-        int item;
+        // Empty pointer ready to receive data
+        PoolPtr node(nullptr, PoolDeleter{nullptr});
         
-        // Keep looping as long as the producer is active OR the queue still has items.
-        // queue.peek() checks if there is anything left to dequeue.
         while (!producer_done || queue.peek() != nullptr) {
             
-            // try_dequeue is lock-free and non-blocking. 
-            // It returns true if it successfully grabbed an item.
-            if (queue.try_dequeue(item)) {
-                std::cout << "  [Consumer] Processed item: " << item << "\n";
+            if (queue.try_dequeue(node)) {
+                
+                std::cout << "  [Consumer] Processed POOLODE ID: " << node->id << "\n";
+                
+                // Memory is safely returned to myPool when 'node' resets on the next loop
+                
             } else {
-                // If the queue is empty, sleep briefly to prevent busy-waiting
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                std::this_thread::yield();
             }
         }
         std::cout << "  [Consumer] Finished processing data.\n"; });
 
-    // Wait for both threads to complete
+    // Wait for completion
     producer.join();
     consumer.join();
 
-    std::cout << "Main program exiting gracefully.\n";
+    std::cout << "Main program exiting smoothly. Pool destructs cleanly.\n";
     return 0;
 }
